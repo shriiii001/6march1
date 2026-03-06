@@ -1,0 +1,340 @@
+# Autonomous Beyond Visual Range (BVR) Air Combat Agent
+## Using Reinforcement Learning — Project Report
+
+**Project:** BVR Air Combat Simulation using Deep Reinforcement Learning
+**Platform:** BVRGym (JSBSim-based Physics Simulator)
+**Algorithm:** Proximal Policy Optimization with LSTM (RecurrentPPO)
+**Environment:** Windows 11, NVIDIA RTX 3050 Laptop GPU (4.3 GB VRAM), CUDA 12.1
+
+---
+
+## 1. Abstract
+
+This project presents the design, implementation, and training of an autonomous fighter aircraft agent capable of performing Beyond Visual Range (BVR) air combat maneuvers using deep reinforcement learning. The agent was trained using Proximal Policy Optimization with Long Short-Term Memory (PPO-LSTM) within a physics-based flight simulation environment (JSBSim via BVRGym). The system enforces real-world BVR doctrine constraints including minimum engagement distance, NEZ-gated missile launch authority, radar lock discipline, and defensive missile evasion maneuvers. The trained agent demonstrates tactically sound behavior including BVR separation maintenance, approach geometry optimization, and structured curriculum-based skill acquisition.
+
+---
+
+## 2. Introduction
+
+### 2.1 Background
+Beyond Visual Range (BVR) air combat refers to aerial engagements occurring at ranges exceeding visual contact, typically 20–150 km. Real-world BVR combat follows strict tactical doctrines involving radar management, engagement geometry, missile employment within the No-Escape Zone (NEZ), and defensive maneuvering against incoming threats.
+
+Traditional trajectory planning and rule-based systems struggle to generalize across diverse BVR scenarios. Reinforcement Learning (RL) offers a data-driven alternative, enabling agents to discover tactical behaviors through environmental interaction.
+
+### 2.2 Objective
+To train an RL agent that:
+- Maintains tactically correct BVR engagement distances (20–120 km)
+- Achieves and maintains radar lock before missile employment
+- Fires missiles only within the No-Escape Zone (NEZ)
+- Executes defensive evasion maneuvers (notch/cold) against incoming missiles
+- Demonstrates disciplined, realistic BVR pilot behavior
+
+---
+
+## 3. System Architecture
+
+### 3.1 Simulation Environment — BVRGym
+BVRGym is a 6-DOF physics-based air combat simulation built on JSBSim, an open-source flight dynamics model. The environment provides:
+- Realistic aerodynamics (F-16 / MiG-class aircraft models)
+- AIM-120 AMRAAM class missile simulation
+- Radar cone / radar lock modeling
+- Multi-agent support (Blue RL agent vs. Red BT agent)
+
+### 3.2 Agent Architecture
+```
+Sensor Data → LSTM Memory → Policy Network → Pilot Actions
+   (14 features          (128 hidden units)   (heading, altitude,
+    × 20 timesteps)                            throttle)
+```
+
+| Component | Specification |
+|---|---|
+| Algorithm | RecurrentPPO (PPO + LSTM) |
+| Policy | MlpLstmPolicy |
+| LSTM hidden size | 128 units |
+| History window | 20 timesteps × 14 features |
+| Learning rate | 3 × 10⁻⁴ |
+| Batch size | 64 |
+| n_steps | 2048 |
+
+---
+
+## 4. Environment Design
+
+### 4.1 Observation Space (14 Features)
+
+| Feature | Description | Why Included |
+|---|---|---|
+| `dist` (normalized) | Relative distance to target | Range awareness |
+| `rel_b` sin, cos | Bearing to target | Nose-on geometry |
+| `closure` | Closing rate (m/s) | Approach velocity |
+| `aspect` sin, cos | Target aspect angle | Shot quality |
+| `lock` | Radar lock status | Weapon gate |
+| `nez` | No-Escape Zone status | Fire authorization |
+| [mach](file:///c:/Users/shrasti%20patel/Downloads/BVRGym-main%20%284%29/BVRGym-main/jsb_gym/simObjects/FDMObject.py#41-43) | Own aircraft energy | Energy management |
+| `alt_diff` | Altitude difference | Engagement geometry |
+| [own_missile](file:///c:/Users/shrasti%20patel/Downloads/BVRGym-main%20%284%29/BVRGym-main/jsb_gym/agents/agents.py#37-39) | Own missile active? | Post-launch tracking |
+| `m_active` | Enemy missile incoming? | Threat awareness |
+| `m_dist` | Incoming missile distance | Threat proximity |
+| `m_rel_b` | Missile bearing (flat-earth) | Notch direction |
+
+> **Note:** All observations are relative — no absolute coordinates, latitude, or longitude are included. This ensures the agent learns tactical reasoning rather than map exploitation.
+
+### 4.2 Action Space (3D Continuous)
+
+| Action | Range | Description |
+|---|---|---|
+| `heading_delta` | [-1, 1] → ±30°/step | Turn rate |
+| `altitude_delta` | [-1, 1] → ±1000m/step | Altitude change |
+| [throttle](file:///c:/Users/shrasti%20patel/Downloads/BVRGym-main%20%284%29/BVRGym-main/jsb_gym/simObjects/FDMObject.py#101-103) | [-1, 1] → [0.4, 1.0] | Engine power |
+
+### 4.3 Scenario Randomization (Per Episode)
+| Parameter | Range |
+|---|---|
+| Initial separation | 60–120 km |
+| Spawn direction | 0°–360° (any direction) |
+| Blue altitude | 7,000–11,000 m |
+| Red altitude | 6,000–12,000 m |
+| Blue speed | 350–450 m/s |
+| Red speed | 300–450 m/s |
+
+---
+
+## 5. Reward Function Design
+
+The reward system enforces real-world BVR doctrine through a prioritized structure:
+
+### Priority 1: Survival (Missile Evasion)
+```
+Missile active:
+  notch_quality = |sin(m_rel_b)|        → [0.0, 1.0]
+  reward += 1.0 × notch_quality         (always)
+  if missile_dist < 25km:
+    reward += 1.5 × notch_quality       (urgent bonus)
+    if flying_toward_missile (< 30°):
+      reward -= 3.0                     (HARD PENALTY)
+
+Missile threat cleared, Blue survived:
+  reward += 5.0                         (evasion success)
+```
+
+### Priority 2: Minimum Range Enforcement
+```
+dist < 15,000 m: reward -= 5.0 × ((15000 - dist) / 15000)²
+dist < 20,000 m: episode terminates immediately
+```
+
+### Priority 3: Offense (only when no missile threat)
+```
+radar_lock:      reward += 0.15
+closure (BVR):   reward += 0.10  (only at 20–60 km)
+NEZ entry:       reward += 3.0   (first entry bonus)
+NEZ dwell:       reward += 0.40/step
+```
+
+### Terminal Rewards
+```
+Kill (Red HP = 0):   reward += 25.0
+Died (Blue HP = 0):  reward -= 25.0
+WVR Merge:           reward -= 10.0
+Missile Miss:        reward -= 8.0
+```
+
+---
+
+## 6. Adversary Design (Red Agent Behavior Tree)
+
+The Red agent uses a Behavior Tree (BT) with the following priority structure:
+
+```
+Root Selector
+├── [PRIORITY 0] MinRange Branch    ← NEW: dist < 20km → turn 180° away
+├── [PRIORITY 1] Threat Branch      → Notch / HardTurn when missile incoming
+├── [PRIORITY 2] Launch Branch      → Crank + fire when in launch range
+├── [PRIORITY 3] Crank Branch       → Offset approach
+└── [PRIORITY 4] Pursue Branch      → Default: fly toward Blue
+```
+
+> **Key Fix:** The `MinRange Branch` was added to prevent Red from closing below 20 km, enforcing BVR doctrine on both agents.
+
+---
+
+## 7. Training Curriculum
+
+A 3-phase curriculum was designed to progressively build agent competency:
+
+### Phase 1: Tracking & BVR Geometry
+- **Duration:** 300,000 steps
+- **Goal:** Learn radar lock, nose-on geometry, BVR spacing
+- **Weapons:** Disabled
+- **Red Difficulty:** 0.0 (passive)
+
+### Phase 2: Weapons Discipline  
+- **Duration:** 180,000 steps
+- **Goal:** NEZ-gated launch, missile miss penalty, shot discipline
+- **Weapons:** Enabled (environment-controlled)
+- **Red Difficulty:** 0.5 (moderate evasion)
+
+### Phase 3: Full Combat
+- **Duration:** 90,000 steps  
+- **Goal:** Missile evasion, defensive maneuvers, survival
+- **Weapons:** Enabled
+- **Red Difficulty:** 1.0 (full evasive BT)
+
+---
+
+## 8. Critical Bugs Identified and Fixed
+
+### Bug 1: Missile Bearing Calculation (Critical)
+**Problem:** `pymap3d.geodetic2enu()` was silently failing, causing `m_rel_b = 0` always.
+- Notch reward: `|sin(0°)| = 0` → defensive reward never fired
+- Missile-toward penalty: `|0°| < 30° → -3.0` → penalty fired constantly regardless of actual heading
+
+**Fix:** Replaced with simple flat-earth bearing calculation:
+```python
+dlat = m_lat - b_lat
+dlon = (m_lon - b_lon) * cos(radians(b_lat))
+m_dist = sqrt((dlat × 111320)² + (dlon × 111320)²)
+m_rel_b = (degrees(arctan2(dlon, dlat)) - blue_heading + 180) % 360 - 180
+```
+
+### Bug 2: Red Agent No Minimum Range (Critical)
+**Problem:** Red's [PursueAction](file:///c:/Users/shrasti%20patel/Downloads/BVRGym-main%20%284%29/BVRGym-main/jsb_gym/bts/expert_red_bt.py#192-205) flew directly toward Blue indefinitely — no range floor.
+
+**Fix:** Added [MinRangeAction](file:///c:/Users/shrasti%20patel/Downloads/BVRGym-main%20%284%29/BVRGym-main/jsb_gym/bts/expert_red_bt.py#141-160) (highest priority in BT):
+```python
+if distance < 20,000 m:
+    heading = (bearing_to_blue + 180) % 360  # Drag away
+```
+
+### Bug 3: Spawn Direction North-Only
+**Problem:** `red_lat = base_lat + sep_deg` always placed Red directly north of Blue.
+
+**Fix:** Randomized spawn angle across 360°:
+```python
+spawn_angle = random(0°, 360°)
+red_lat = base_lat + sep × cos(angle) / 111320
+red_lon = base_lon + sep × sin(angle) / (111320 × cos(lat))
+```
+
+### Bug 4: Action Space Too Slow
+**Problem:** Old 4D action space had only 5°/step heading rate — insufficient for BVR geometry.
+
+**Fix:** Simplified to 3D action space with 30°/step heading rate (6× improvement).
+
+### Bug 5: Kill Detection Timing
+**Problem:** HP check happened immediately at missile launch — always 0 kills.
+
+**Fix:** HP check moved to every simulation sub-step to detect actual missile impact.
+
+---
+
+## 9. Results
+
+### Training Performance
+| Phase | Steps | Avg Reward (End) | FPS |
+|---|---|---|---|
+| Phase 1 | 300,000 | +15.7 | 49 |
+| Phase 2 | 180,000 | +58.5 | 33 |
+| Phase 3 | 90,000 | -47.0* | 47 |
+
+> *Phase 3 reward is negative initially because defensive maneuvering is a harder task than Phase 1/2 geometry. More training steps required.
+
+### Observed Behaviors
+| Behavior | Observed |
+|---|---|
+| BVR separation maintained (> 20 km) | ✅ Yes |
+| Random spawn direction | ✅ Yes |
+| Radar lock before approach | ✅ Partial |
+| NEZ-gated firing | ✅ Yes |
+| Defensive maneuvers (notch) | ⚠️ Partial (needs more training) |
+| Kill rate | ⚠️ 0% (Phase 3 too short) |
+
+---
+
+## 10. Evaluation & Visualization
+
+ACMI (Air Combat Maneuvering Instrumentation) files are generated for Tacview visualization:
+
+```bash
+# Generate ACMI files for any trained model:
+python evaluate_and_visualize.py --model trained/expert_bvr_phase3 --phase 3 --episodes 10
+```
+
+Output files in `data_output/acmi/` can be opened in **Tacview** for 3D flight path replay including:
+- Aircraft positions and headings
+- Missile launch and flight
+- Radar lock indicators
+- Kill/death events
+
+---
+
+## 11. Limitations & Future Work
+
+### Current Limitations
+1. **Insufficient training steps** — Full BVR competency requires 5–10 million steps per phase (~40 hrs on RTX 3050)
+2. **Defensive behavior** — Notch maneuver learning requires Phase 3 training with >1M steps
+3. **Single vs. single** — Current setup is 1v1; real BVR is multi-aircraft
+
+### Future Work
+| Area | Proposed Enhancement |
+|---|---|
+| Training Scale | 5M+ steps per phase on higher-end GPU |
+| Multi-Agent | 2v2 or 4v4 BVR scenarios |
+| Sensor Realism | Radar jamming, chaff/flare modeling |
+| Maneuver Library | Explicit crank, notch, drag sub-policies |
+| Transfer Learning | Pre-train on simplified env, fine-tune on full |
+
+---
+
+## 12. Technology Stack
+
+| Component | Technology |
+|---|---|
+| Flight Simulator | JSBSim 1.1 (6-DOF physics engine) |
+| RL Framework | Stable-Baselines3 + sb3-contrib |
+| RL Algorithm | RecurrentPPO (PPO + LSTM) |
+| Environment Wrapper | BVRGym (Gymnasium-compatible) |
+| Red Agent | Behavior Tree (py_trees) |
+| Visualization | Tacview ACMI |
+| Language | Python 3.10 |
+| GPU | NVIDIA RTX 3050 Laptop GPU (CUDA 12.1) |
+
+---
+
+## 13. File Structure
+
+```
+BVRGym-main/
+├── train_expert_bvr.py              ← Training pipeline (Phase 1/2/3)
+├── evaluate_and_visualize.py        ← ACMI generation for Tacview
+├── jsb_gym/
+│   ├── envs/
+│   │   ├── expert_bvr_env.py        ← Main environment (v4)
+│   │   ├── curriculum_env.py        ← Phase-gated wrappers
+│   │   └── config/expert_env_conf.py ← Configuration
+│   ├── agents/
+│   │   ├── expert_agents.py         ← Blue RL agent interface
+│   │   └── agents.py                ← Base agent class
+│   ├── bts/
+│   │   └── expert_red_bt.py         ← Red BT agent (with MinRange fix)
+│   └── utils/
+│       └── acmi_logger.py           ← Tacview ACMI file writer
+└── trained/
+    ├── expert_bvr_phase1.zip        ← Phase 1 final model
+    ├── expert_bvr_phase2.zip        ← Phase 2 final model
+    └── expert_bvr_phase3.zip        ← Phase 3 final model (latest)
+```
+
+---
+
+## 14. Conclusion
+
+This project successfully established a complete reinforcement learning pipeline for autonomous BVR air combat simulation. All critical real-world BVR doctrines were enforced at the environment level — including 20 km minimum engagement range, NEZ-gated weapon release, radar lock requirements, and missile evasion reward signals. Multiple systemic bugs were identified and fixed during development, including a critical silent failure in missile bearing calculation that was preventing the agent from receiving any defensive reward signal.
+
+The trained model demonstrates foundational BVR behaviors including correct engagement geometry, BVR spacing discipline, and structured curriculum-based learning. Full tactical competency — including reliable missile evasion maneuvers and kill capability — requires significantly more training time (5–10× current steps) on a higher-performance GPU, which constitutes the primary recommendation for future work.
+
+---
+
+*Report prepared for professional project documentation.*
+*System: BVRGym-main | Algorithm: RecurrentPPO (sb3-contrib) | Hardware: RTX 3050 Laptop GPU*
